@@ -1,0 +1,45 @@
+name: Build VersionSpoof.dylib
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'VersionSpoof/**'
+      - '.github/workflows/versionspoof-dylib.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          clang --version | head -n 1
+
+      - name: Build dylib (arm64 / arm64e, lipo merged)
+        working-directory: VersionSpoof
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Verify artifact
+        working-directory: VersionSpoof
+        run: |
+          lipo -info build/VersionSpoof.dylib
+          otool -L build/VersionSpoof.dylib
+          nm -gU build/VersionSpoof.dylib | grep -i VSInitVersionSpoof || true
+          shasum -a 256 build/VersionSpoof.dylib | tee build/SHA256SUMS.txt
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: VersionSpoof-dylib
+          path: |
+            VersionSpoof/build/VersionSpoof.dylib
+            VersionSpoof/build/SHA256SUMS.txt
+          if-no-files-found: error

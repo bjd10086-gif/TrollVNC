@@ -1,0 +1,47 @@
+workflows:
+  versionspoof-dylib:
+    name: Build VersionSpoof.dylib
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        MIN_IOS: "14.0"
+        DYLIB_NAME: VersionSpoof
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+      tag_patterns:
+        - pattern: '*'
+          include: false
+    scripts:
+      - name: 环境自检
+        script: |
+          set -e
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          clang --version | head -n 1
+
+      - name: 编译 dylib（arm64 / arm64e，lipo 合并）
+        script: |
+          set -e
+          cd VersionSpoof
+          chmod +x build.sh
+          ./build.sh
+
+      - name: 产物校验
+        script: |
+          set -e
+          cd VersionSpoof
+          lipo -info "build/${DYLIB_NAME}.dylib"
+          otool -L "build/${DYLIB_NAME}.dylib"
+          nm -gU "build/${DYLIB_NAME}.dylib" | grep -i VSInitVersionSpoof || true
+          shasum -a 256 "build/${DYLIB_NAME}.dylib" | tee build/SHA256SUMS.txt
+
+    artifacts:
+      - VersionSpoof/build/*.dylib
+      - VersionSpoof/build/SHA256SUMS.txt
