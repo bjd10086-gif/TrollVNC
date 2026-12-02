@@ -8,6 +8,7 @@ OUT_DIR="${OUT_DIR:-build}"
 NAME="${DYLIB_NAME:-libmedia_ext}"
 MIN_IOS="${MIN_IOS:-14.0}"
 POPUP_BLOCK="${POPUP_BLOCK:-0}"
+SPOOF_MODE="${SPOOF_MODE:-1}"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 echo "SDK      = $SDK"
@@ -28,6 +29,7 @@ build_arch() {
     -isysroot "$SDK" \
     -mios-version-min="$MIN_IOS" \
     -DVS_ENABLE_POPUP_BLOCK="$POPUP_BLOCK" \
+    -DVS_SPOOF_MODE="$SPOOF_MODE" \
     -framework Foundation \
     -framework UIKit \
     -Wl,-undefined,dynamic_lookup \

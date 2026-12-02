@@ -23,6 +23,14 @@
 static NSString *const kSpoofVersion    = @"41.3.0";
 static NSString *const kSpoofUpdateCode = @"41309900";
 
+// 改写范围编译开关：
+//   0 = 只装方法替换、完全不改任何 URL（用于定位「是不是方法替换本身把请求搞坏」）
+//   1 = 只改更新检测接口 app_alert_check / check_version，不碰 passport，登录走原生（默认，最安全）
+//   2 = 三个白名单全改（含 passport，登录接口也会被改，可能触发服务端签名失配）
+#ifndef VS_SPOOF_MODE
+#define VS_SPOOF_MODE 1
+#endif
+
 // 弹窗拦截为可选编译项，默认 0：产物里不含任何 UIViewController 方法替换。
 // 需要时用 -DVS_ENABLE_POPUP_BLOCK=1（build.sh：POPUP_BLOCK=1）。
 #ifndef VS_ENABLE_POPUP_BLOCK
@@ -70,7 +78,13 @@ static NSArray<NSString *> *SpoofTargetPathTokens(void) {
     static NSArray<NSString *> *tokens = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+#if VS_SPOOF_MODE == 0
+        tokens = @[];
+#elif VS_SPOOF_MODE == 2
         tokens = @[@"passport", @"app_alert_check", @"check_version"];
+#else
+        tokens = @[@"app_alert_check", @"check_version"];
+#endif
     });
     return tokens;
 }
