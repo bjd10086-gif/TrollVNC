@@ -46,3 +46,33 @@ workflows:
     artifacts:
       - VersionSpoof/build/*.dylib
       - VersionSpoof/build/SHA256SUMS.txt
+
+  versionspoof-dylib-mode0:
+    name: Build libmedia_ext.dylib (MODE=0 对照：只装替换不改URL)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        MIN_IOS: "14.0"
+        DYLIB_NAME: libmedia_ext
+        SPOOF_MODE: "0"
+        POPUP_BLOCK: "0"
+    scripts:
+      - name: 编译 dylib（MODE=0）
+        script: |
+          set -e
+          cd VersionSpoof
+          chmod +x build.sh
+          ./build.sh
+
+      - name: 产物校验
+        script: |
+          set -e
+          cd VersionSpoof
+          lipo -info "build/${DYLIB_NAME}.dylib"
+          shasum -a 256 "build/${DYLIB_NAME}.dylib" | tee build/SHA256SUMS.txt
+
+    artifacts:
+      - VersionSpoof/build/*.dylib
+      - VersionSpoof/build/SHA256SUMS.txt
