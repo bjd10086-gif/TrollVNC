@@ -180,6 +180,9 @@ static NSURL *SpoofRewriteURL(NSURL *url) {
                              [absolute substringFromIndex:queryEnd]];
 
     NSURL *newURL = [NSURL URLWithString:newAbsolute];
+    if (newURL) {
+        NSLog(@"[VersionSpoof] URL 改写 %@ -> %@", absolute, newURL.absoluteString);
+    }
     return newURL ?: url;
 }
 
@@ -237,6 +240,7 @@ static NSString *SpoofRewriteUserAgent(NSString *userAgent) {
                              withTemplate:kSpoofUACode];
     }
 
+    NSLog(@"[VersionSpoof] UA 改写 %@ -> %@", userAgent, [result copy]);
     return [result copy];
 }
 
@@ -244,7 +248,6 @@ static BOOL SpoofIsUserAgentField(NSString *field) {
     if (![field isKindOfClass:[NSString class]]) return NO;
     return [field caseInsensitiveCompare:kUserAgentField] == NSOrderedSame;
 }
-
 #pragma mark - 请求对象取值工具
 
 static NSURL *SpoofRequestCurrentURL(id request) {
