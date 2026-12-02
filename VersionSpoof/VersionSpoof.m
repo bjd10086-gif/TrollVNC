@@ -347,7 +347,20 @@ static id SpoofRequestInitWithURLAndPolicy(id self, SEL _cmd, NSURL *URL,
 
 #pragma mark - Hook: -[UIViewController presentViewController:animated:completion:]
 
-static NSArray<NSString *> *SpoofUpdateKeywords(void) {
+// 强短语：自定义弹窗必须命中这些才算更新弹窗，避免「更新头像 / 更新资料 / 隐私政策更新」这类页面文案误伤
+static NSArray<NSString *> *SpoofStrongUpdateKeywords(void) {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[@"版本过低", @"发现新版本", @"强制更新", @"立即升级", @"前往升级",
+                     @"去升级", @"需要升级", @"请升级", @"升级后", @"更新到", @"更新至",
+                     @"无法继续使用", @"不再支持"];
+    });
+    return keywords;
+}
+
+// 弱词：只对 UIAlertController 这种天然弹窗形态生效（文案短，误伤概率低）
+static NSArray<NSString *> *SpoofWeakUpdateKeywords(void) {
     static NSArray<NSString *> *keywords = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -356,12 +369,48 @@ static NSArray<NSString *> *SpoofUpdateKeywords(void) {
     return keywords;
 }
 
-static BOOL SpoofTextLooksLikeUpdatePrompt(NSString *text) {
+// 登录 / 鉴权 / 网页类控制器一律放行，绝不当成更新弹窗拦掉
+static BOOL SpoofClassLooksLikeLoginFlow(NSString *className) {
+    if (className.length == 0) return NO;
+    static NSArray<NSString *> *tokens = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        tokens = @[@"login", @"signin", @"sign_in", @"auth", @"passport", @"account",
+                   @"webview", @"webcontroller", @"browser", @"safari", @"document",
+                   @"agreement", @"privacy", @"permission", @"verify", @"captcha",
+                   @"sheet", @"picker", @"keyboard"];
+    });
+    NSString *lower = className.lowercaseString;
+    for (NSString *token in tokens) {
+        if ([lower rangeOfString:token].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+static BOOL SpoofTextMatchesAny(NSString *text, NSArray<NSString *> *keywords) {
     if (![text isKindOfClass:[NSString class]] || text.length == 0) return NO;
-    for (NSString *keyword in SpoofUpdateKeywords()) {
+    if (text.length > 400) return NO; // 长文本是页面正文，不是弹窗文案
+    for (NSString *keyword in keywords) {
         if ([text rangeOfString:keyword].location != NSNotFound) return YES;
     }
     return NO;
+}
+
+// 视图节点计数：弹窗是小视图树，整页是大树，用它把整页排除掉
+static NSUInteger SpoofViewNodeCount(UIView *root, NSUInteger cap) {
+    if (!root) return 0;
+    NSUInteger count = 0;
+    NSUInteger index = 0;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    while (index < queue.count && count <= cap) {
+        UIView *node = queue[index];
+        index += 1;
+        count += 1;
+        for (UIView *child in node.subviews) {
+            [queue addObject:child];
+        }
+    }
+    return count;
 }
 
 static void SpoofCollectTextsFromView(UIView *view, NSMutableArray<NSString *> *collector) {
@@ -399,47 +448,35 @@ static void SpoofCollectTextsFromView(UIView *view, NSMutableArray<NSString *> *
 
 static BOOL SpoofViewControllerIsUpdatePrompt(UIViewController *controller) {
     if (![controller isKindOfClass:[UIViewController class]]) return NO;
+    if (SpoofClassLooksLikeLoginFlow(NSStringFromClass([controller class]))) return NO;
 
-    NSMutableArray<NSString *> *texts = [NSMutableArray array];
-
-    if (controller.title.length) [texts addObject:controller.title];
-
+    // UIAlertController：天然弹窗形态，标题/正文/按钮拼接后命中弱词即可
     if ([controller isKindOfClass:[UIAlertController class]]) {
         UIAlertController *alert = (UIAlertController *)controller;
-        if (alert.title.length) [texts addObject:alert.title];
-        if (alert.message.length) [texts addObject:alert.message];
+        NSMutableString *joined = [NSMutableString string];
+        if (alert.title.length) [joined appendString:alert.title];
+        if (alert.message.length) [joined appendString:alert.message];
         for (UIAlertAction *action in alert.actions) {
-            if (action.title.length) [texts addObject:action.title];
+            if (action.title.length) [joined appendString:action.title];
         }
-    } else {
-        // 自定义弹窗控制器：按常见文案属性兜底读取
-        NSArray<NSString *> *candidateKeys = @[@"message", @"text", @"content", @"contentText", @"alertText", @"tipText"];
-        for (NSString *key in candidateKeys) {
-            if (![controller respondsToSelector:NSSelectorFromString(key)]) continue;
-            id value = nil;
-            @try {
-                value = [controller valueForKey:key];
-            } @catch (__unused NSException *exception) {
-                value = nil;
-            }
-            if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) {
-                [texts addObject:(NSString *)value];
-            }
-        }
+        return SpoofTextMatchesAny(joined, SpoofWeakUpdateKeywords());
     }
 
-    // present 前强制取一次 view，从视图树里捡 UILabel / UIButton / UITextView 文案
-    @try {
-        UIView *view = controller.isViewLoaded ? controller.view : [controller view];
-        if (view) SpoofCollectTextsFromView(view, texts);
-    } @catch (__unused NSException *exception) {
-        // 视图加载失败时只依赖已收集的文案
-    }
+    // 自定义弹窗：绝不在这里主动 loadView（会打断 present 流程，表现为「点了没反应」），
+    // 只检查已经加载好的小视图树，且必须命中强短语。
+    if (!controller.isViewLoaded) return NO;
+
+    UIView *view = controller.view;
+    if (!view) return NO;
+    if (SpoofViewNodeCount(view, 80) > 80) return NO;
+
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    SpoofCollectTextsFromView(view, texts);
+    if (texts.count == 0 || texts.count > 40) return NO;
 
     for (NSString *text in texts) {
-        if (SpoofTextLooksLikeUpdatePrompt(text)) return YES;
+        if (SpoofTextMatchesAny(text, SpoofStrongUpdateKeywords())) return YES;
     }
-
     return NO;
 }
 
@@ -448,7 +485,14 @@ static void SpoofPresentViewController(id self, SEL _cmd, UIViewController *view
     IMP original = SpoofOriginalIMP(self, _cmd);
     if (!original) return;
 
-    if (SpoofViewControllerIsUpdatePrompt(viewController)) {
+    BOOL shouldBlock = NO;
+    @try {
+        shouldBlock = SpoofViewControllerIsUpdatePrompt(viewController);
+    } @catch (__unused NSException *exception) {
+        shouldBlock = NO; // 判定过程出任何异常都放行，绝不打断正常页面
+    }
+
+    if (shouldBlock) {
         NSLog(@"[VersionSpoof] 已拦截更新弹窗：%@", NSStringFromClass([viewController class]));
         // 让调用方的 completion 照常回调，避免其内部状态卡在“等待弹出完成”
         if (completion) {
