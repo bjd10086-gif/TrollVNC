@@ -1,0 +1,48 @@
+name: Build VersionSpoof dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'VersionSpoof/**'
+      - '.github/workflows/versionspoof.yml'
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain check
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          clang --version | head -n 1
+
+      - name: Build dylib (arm64 / arm64e + lipo)
+        run: |
+          cd VersionSpoof
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Verify product
+        run: |
+          cd VersionSpoof
+          lipo -info build/VersionSpoof.dylib
+          otool -L build/VersionSpoof.dylib
+          otool -l build/VersionSpoof.dylib | grep -q "__mod_init_func" && echo "constructor(__mod_init_func) OK"
+          shasum -a 256 build/VersionSpoof.dylib | tee build/SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VersionSpoof-dylib
+          path: |
+            VersionSpoof/build/VersionSpoof.dylib
+            VersionSpoof/build/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
