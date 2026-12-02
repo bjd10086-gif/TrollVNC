@@ -1240,22 +1240,46 @@ static void VSInstallUIHooks(void) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
+// 通过运行时取值读取 connectedScenes / scene.windows，
+// 全程不出现 UIScene / UIWindowScene 类型。
+// 原因：部分 iOS SDK 的 UIKit.tbd 未导出这两个类的符号，静态引用会导致
+//   Undefined symbols for architecture arm64: "_OBJC_CLASS_$_UIScene"
+// 链接失败；改成动态查类后与 SDK 版本解耦。
+static NSArray *VSSceneList(UIApplication *application) {
+    if (!application) return @[];
+    if (![application respondsToSelector:NSSelectorFromString(@"connectedScenes")]) return @[];
+    id scenes = [application valueForKey:@"connectedScenes"];
+    if ([scenes isKindOfClass:[NSSet class]]) return [(NSSet *)scenes allObjects];
+    if ([scenes isKindOfClass:[NSArray class]]) return (NSArray *)scenes;
+    return @[];
+}
+
+static NSArray<UIWindow *> *VSSceneWindows(id scene) {
+    if (!scene) return @[];
+    if (![scene respondsToSelector:NSSelectorFromString(@"windows")]) return @[];
+    id windows = [scene valueForKey:@"windows"];
+    if ([windows isKindOfClass:[NSArray class]]) return (NSArray<UIWindow *> *)windows;
+    if ([windows isKindOfClass:[NSSet class]]) return [(NSSet *)windows allObjects];
+    return @[];
+}
+
 static UIWindow *VSFindKeyWindow(void) {
     UIApplication *application = [UIApplication sharedApplication];
     if (!application) return nil;
 
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in application.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
-            for (UIWindow *window in windowScene.windows) {
+    Class windowSceneClass = NSClassFromString(@"UIWindowScene");
+    if (windowSceneClass) {
+        NSArray *scenes = VSSceneList(application);
+        for (id scene in scenes) {
+            if (![scene isKindOfClass:windowSceneClass]) continue;
+            for (UIWindow *window in VSSceneWindows(scene)) {
                 if (window.isKeyWindow) return window;
             }
         }
-        for (UIScene *scene in application.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
-            if (windowScene.windows.count > 0) return windowScene.windows.firstObject;
+        for (id scene in scenes) {
+            if (![scene isKindOfClass:windowSceneClass]) continue;
+            NSArray<UIWindow *> *sceneWindows = VSSceneWindows(scene);
+            if (sceneWindows.count > 0) return sceneWindows.firstObject;
         }
     }
 
@@ -1526,11 +1550,11 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
 
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
 
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in application.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
-            [windows addObjectsFromArray:windowScene.windows];
+    Class windowSceneClass = NSClassFromString(@"UIWindowScene");
+    if (windowSceneClass) {
+        for (id scene in VSSceneList(application)) {
+            if (![scene isKindOfClass:windowSceneClass]) continue;
+            [windows addObjectsFromArray:VSSceneWindows(scene)];
         }
     }
     for (UIWindow *window in application.windows) {
