@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # VersionSpoof.m -> libmedia_ext.dylib
-# 在 macOS + Xcode 环境下运行（Codemagic 的 mac_mini_m2 实例自带）
+# 在 macOS + Xcode 环境下运行（Codemagic / GitHub macos runner 自带）
 set -euo pipefail
 
 SRC="${SRC:-VersionSpoof.m}"
@@ -9,11 +9,16 @@ NAME="${DYLIB_NAME:-libmedia_ext}"
 MIN_IOS="${MIN_IOS:-14.0}"
 POPUP_BLOCK="${POPUP_BLOCK:-0}"
 SPOOF_MODE="${SPOOF_MODE:-1}"
+# 默认只编 arm64（够用且最快）；需要双架构就 ARCHS="arm64 arm64e"
+ARCHS="${ARCHS:-arm64}"
 
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-echo "SDK      = $SDK"
-echo "MIN_IOS  = $MIN_IOS"
-echo "SRC      = $SRC"
+echo "SDK        = $SDK"
+echo "MIN_IOS    = $MIN_IOS"
+echo "SRC        = $SRC"
+echo "ARCHS      = $ARCHS"
+echo "SPOOF_MODE = $SPOOF_MODE"
+echo "POPUP_BLOCK= $POPUP_BLOCK"
 
 mkdir -p "$OUT_DIR"
 
@@ -40,24 +45,24 @@ build_arch() {
 }
 
 SLICES=()
+for ARCH in $ARCHS; do
+  echo "[build] $ARCH"
+  if build_arch "$ARCH"; then
+    SLICES+=("$OUT_DIR/${NAME}-${ARCH}.dylib")
+  else
+    echo "  $ARCH 编译失败，跳过"
+  fi
+done
 
-echo "[1/3] arm64"
-build_arch arm64
-SLICES+=("$OUT_DIR/${NAME}-arm64.dylib")
-
-echo "[2/3] arm64e"
-if build_arch arm64e 2>/dev/null; then
-  SLICES+=("$OUT_DIR/${NAME}-arm64e.dylib")
-else
-  echo "  arm64e 编译失败（当前 clang 不支持该 arch），仅产出 arm64"
-fi
-
-echo "[3/3] lipo 合并"
-if [ "${#SLICES[@]}" -gt 1 ]; then
-  xcrun lipo -create "${SLICES[@]}" -output "$OUT_DIR/${NAME}.dylib"
-else
+if [ "${#SLICES[@]}" -eq 0 ]; then
+  echo "没有可用产物"
+  exit 1
+elif [ "${#SLICES[@]}" -eq 1 ]; then
   cp "${SLICES[0]}" "$OUT_DIR/${NAME}.dylib"
+else
+  xcrun lipo -create "${SLICES[@]}" -output "$OUT_DIR/${NAME}.dylib"
 fi
+
 rm -f "$OUT_DIR/${NAME}-arm64.dylib" "$OUT_DIR/${NAME}-arm64e.dylib"
 
 lipo -info "$OUT_DIR/${NAME}.dylib"
