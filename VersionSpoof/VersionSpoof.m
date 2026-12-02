@@ -1,27 +1,31 @@
 //
 //  VersionSpoof.m
-//  兼容性测试辅助库：本地版本参数伪装 + 升级弹窗拦截
+//  兼容性测试辅助库：版本参数伪装 + 升级弹窗拦截 + App Store 实时版本同步
 //
 //  运行环境：iOS 14+ / 非越狱 / TrollFools 注入（LC_LOAD_DYLIB）
 //  依赖：Foundation + UIKit + Objective-C Runtime，无任何第三方依赖
 //        不使用 CydiaSubstrate / ElleKit / Logos（%hook / %orig）
 //
-//  编译（单文件即可）：
+//  编译：
 //    SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 //    clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
 //          -isysroot "$SDK" -mios-version-min=14.0 \
-//          -framework Foundation -framework UIKit \
+//          -framework Foundation -framework UIKit -framework CoreGraphics \
+//          -Wl,-undefined,dynamic_lookup \
 //          -install_name @executable_path/VersionSpoof.dylib \
 //          -o VersionSpoof.dylib VersionSpoof.m
 //
 //  配置项（写入宿主 App 的 NSUserDefaults 域）：
-//    VSShortVersion     伪装 CFBundleShortVersionString，默认 41.3.0
-//    VSBundleVersion    伪装 CFBundleVersion，默认 413001
-//    VSUpdateCode       伪装 update_version_code，默认 41309900
+//    VSShortVersion     当前伪装版本号，默认 41.3.0
+//    VSBundleVersion    当前伪装构建号，默认 413001
+//    VSUpdateCode       当前 update_version_code，默认 41309900
+//    VSAutoUpdate       每次启动联网拉取 App Store 最新版本，默认 YES
+//    VSLookupID         App Store 数字 ID，默认 1142110895（抖音）
 //    VSEnabled          总开关，默认 YES
 //    VSBlockPopups      弹窗拦截开关，默认 YES
-//    VSExtraKeywords    追加拦截关键词（英文逗号分隔，可为空）
+//    VSExtraKeywords    追加拦截关键词，英文逗号分隔
 //    VSVerboseLog       输出调试日志，默认 NO
+//    VSVersionSource    版本来源标记：default / remote / manual
 //
 //  交互：三指双击屏幕任意位置呼出设置面板。
 //
@@ -35,19 +39,29 @@
 static NSString * const VSKeyShortVersion  = @"VSShortVersion";
 static NSString * const VSKeyBundleVersion = @"VSBundleVersion";
 static NSString * const VSKeyUpdateCode    = @"VSUpdateCode";
+static NSString * const VSKeyAutoUpdate    = @"VSAutoUpdate";
+static NSString * const VSKeyLookupID      = @"VSLookupID";
 static NSString * const VSKeyEnabled       = @"VSEnabled";
 static NSString * const VSKeyBlockPopups   = @"VSBlockPopups";
 static NSString * const VSKeyExtraKeywords = @"VSExtraKeywords";
 static NSString * const VSKeyVerboseLog    = @"VSVerboseLog";
+static NSString * const VSKeyVersionSource = @"VSVersionSource";
+
+static NSString * const VSKeyLaunchTimestamp = @"VSLaunchTimestamp";
+static NSString * const VSKeyLaunchSegfaults = @"VSLaunchSegfaults";
 
 static NSString * const VSDefaultShortVersion  = @"41.3.0";
 static NSString * const VSDefaultBundleVersion = @"413001";
 static NSString * const VSDefaultUpdateCode    = @"41309900";
+static NSString * const VSDefaultLookupID      = @"1142110895";
 
-// 关联对象 key（用静态变量地址当 key）
+// 连续启动后存活不足该秒数，判定为一次异常退出
+static const NSTimeInterval VSHeartbeatSeconds = 15.0;
+// 连续异常退出达到该次数，自动进入安全模式（关闭全部 hook）
+static const NSInteger VSSegfaultThreshold = 2;
+
 static char VSPanelMarkerKey;
 static char VSHiddenMarkerKey;
-static char VSPresentingMarkerKey;
 
 #pragma mark - 日志
 
@@ -95,6 +109,46 @@ static NSString *VSPercentDecoded(NSString *s) {
     if ([s rangeOfString:@"%"].location == NSNotFound) return s;
     NSString *decoded = [s stringByRemovingPercentEncoding];
     return decoded ?: s;
+}
+
+// 版本号拆成 主.次.修订，缺位补 0，多余位忽略
+static BOOL VSComponentsFromVersion(NSString *version,
+                                    NSInteger *outMajor,
+                                    NSInteger *outMinor,
+                                    NSInteger *outPatch) {
+    NSString *trimmed = VSTrimmed(version);
+    if (trimmed.length == 0) return NO;
+
+    NSArray<NSString *> *parts = [trimmed componentsSeparatedByString:@"."];
+    if (parts.count == 0) return NO;
+
+    NSInteger values[3] = {0, 0, 0};
+    for (NSUInteger index = 0; index < parts.count && index < 3; index++) {
+        NSString *piece = parts[index];
+        if (!VSIsAllDigits(piece)) return NO;
+        values[index] = piece.integerValue;
+    }
+
+    if (outMajor) *outMajor = values[0];
+    if (outMinor) *outMinor = values[1];
+    if (outPatch) *outPatch = values[2];
+    return YES;
+}
+
+// 42.1.0 -> 421001
+static NSString *VSBuildFromVersion(NSString *version) {
+    NSInteger major = 0, minor = 0, patch = 0;
+    if (!VSComponentsFromVersion(version, &major, &minor, &patch)) return nil;
+    return [NSString stringWithFormat:@"%ld%ld%03ld",
+            (long)major, (long)minor, (long)patch];
+}
+
+// 42.1.0 -> 42109900 ；41.3.0 -> 41309900
+static NSString *VSUpdateCodeFromVersion(NSString *version) {
+    NSInteger major = 0, minor = 0, patch = 0;
+    if (!VSComponentsFromVersion(version, &major, &minor, &patch)) return nil;
+    return [NSString stringWithFormat:@"%ld%ld%05ld",
+            (long)major, (long)minor, (long)(patch * 1000 + 9900)];
 }
 
 // 把版本号转成安全的正则替换模板（转义 \ 与 $）
@@ -148,8 +202,11 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
 @property (nonatomic, copy, readonly) NSString *shortVersion;
 @property (nonatomic, copy, readonly) NSString *bundleVersion;
 @property (nonatomic, copy, readonly) NSString *updateCode;
+@property (nonatomic, copy, readonly) NSString *versionSource;
+@property (nonatomic, copy, readonly) NSString *lookupID;
 @property (nonatomic, assign, readonly) BOOL enabled;
 @property (nonatomic, assign, readonly) BOOL blockPopups;
+@property (nonatomic, assign, readonly) BOOL autoUpdate;
 @property (nonatomic, copy, readonly) NSArray<NSString *> *keywords;
 @property (nonatomic, assign, readonly) NSUInteger generation;
 
@@ -157,11 +214,17 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
 
 - (NSArray<NSString *> *)buildKeywords;
 - (void)reload;
+
 - (BOOL)saveShortVersion:(NSString *)shortVersion
            bundleVersion:(NSString *)bundleVersion
               updateCode:(NSString *)updateCode;
+
+// App Store 拉回最新版本号后调用：自动换算构建号与 update_version_code 并落盘
+- (BOOL)applyRemoteVersion:(NSString *)version;
+
 - (void)applyEnabled:(BOOL)enabled;
 - (void)applyBlockPopups:(BOOL)blockPopups;
+- (void)applyAutoUpdate:(BOOL)autoUpdate;
 - (void)resetToDefaults;
 
 @end
@@ -171,8 +234,11 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
     NSString *_shortVersion;
     NSString *_bundleVersion;
     NSString *_updateCode;
+    NSString *_versionSource;
+    NSString *_lookupID;
     BOOL _enabled;
     BOOL _blockPopups;
+    BOOL _autoUpdate;
     NSArray<NSString *> *_keywords;
     NSUInteger _generation;
 }
@@ -194,8 +260,11 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
         _shortVersion = VSDefaultShortVersion;
         _bundleVersion = VSDefaultBundleVersion;
         _updateCode = VSDefaultUpdateCode;
+        _versionSource = @"default";
+        _lookupID = VSDefaultLookupID;
         _enabled = YES;
         _blockPopups = YES;
+        _autoUpdate = YES;
         _keywords = [self buildKeywords];
         _generation = 1;
     }
@@ -236,11 +305,16 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
     NSString *shortVersion = [defaults stringForKey:VSKeyShortVersion];
     NSString *bundleVersion = [defaults stringForKey:VSKeyBundleVersion];
     NSString *updateCode = [defaults stringForKey:VSKeyUpdateCode];
+    NSString *versionSource = [defaults stringForKey:VSKeyVersionSource];
+    NSString *lookupID = [defaults stringForKey:VSKeyLookupID];
 
     id enabledObject = [defaults objectForKey:VSKeyEnabled];
     id popupObject = [defaults objectForKey:VSKeyBlockPopups];
+    id autoObject = [defaults objectForKey:VSKeyAutoUpdate];
+
     BOOL enabled = enabledObject ? [defaults boolForKey:VSKeyEnabled] : YES;
     BOOL blockPopups = popupObject ? [defaults boolForKey:VSKeyBlockPopups] : YES;
+    BOOL autoUpdate = autoObject ? [defaults boolForKey:VSKeyAutoUpdate] : YES;
 
     NSArray<NSString *> *keywords = [self buildKeywords];
 
@@ -248,17 +322,23 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
     _shortVersion = (shortVersion.length > 0) ? [shortVersion copy] : VSDefaultShortVersion;
     _bundleVersion = (bundleVersion.length > 0) ? [bundleVersion copy] : VSDefaultBundleVersion;
     _updateCode = (updateCode.length > 0) ? [updateCode copy] : VSDefaultUpdateCode;
+    _versionSource = (versionSource.length > 0) ? [versionSource copy] : @"default";
+    _lookupID = (lookupID.length > 0) ? [lookupID copy] : VSDefaultLookupID;
     _enabled = enabled;
     _blockPopups = blockPopups;
+    _autoUpdate = autoUpdate;
     _keywords = keywords;
     _generation += 1;
+
     NSString *loggedVersion = [_shortVersion copy];
     NSString *loggedBuild = [_bundleVersion copy];
     NSString *loggedCode = [_updateCode copy];
+    NSString *loggedSource = [_versionSource copy];
     [_lock unlock];
 
-    VSLog(@"配置载入 version=%@ build=%@ code=%@ enabled=%d popups=%d",
-          loggedVersion, loggedBuild, loggedCode, (int)enabled, (int)blockPopups);
+    VSLog(@"配置载入 version=%@ build=%@ code=%@ source=%@ enabled=%d popups=%d auto=%d",
+          loggedVersion, loggedBuild, loggedCode, loggedSource,
+          (int)enabled, (int)blockPopups, (int)autoUpdate);
 }
 
 - (BOOL)saveShortVersion:(NSString *)shortVersion
@@ -268,14 +348,37 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
     NSString *bv = VSTrimmed(bundleVersion);
     NSString *uc = VSTrimmed(updateCode);
 
-    if (!VSIsDottedVersion(sv)) return NO;               // 形如 41.3.0
-    if (!VSIsAllDigits(bv) || bv.length < 4) return NO;  // 构建号，至少 4 位数字
-    if (!VSIsAllDigits(uc)) return NO;                   // update_version_code 纯数字
+    if (!VSIsDottedVersion(sv)) return NO;
+    if (!VSIsAllDigits(bv) || bv.length < 4) return NO;
+    if (!VSIsAllDigits(uc)) return NO;
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setObject:sv forKey:VSKeyShortVersion];
     [defaults setObject:bv forKey:VSKeyBundleVersion];
     [defaults setObject:uc forKey:VSKeyUpdateCode];
+    [defaults setObject:@"manual" forKey:VSKeyVersionSource];
+    [defaults synchronize];
+
+    [self reload];
+    return YES;
+}
+
+- (BOOL)applyRemoteVersion:(NSString *)version {
+    NSString *trimmed = VSTrimmed(version);
+    if (!VSIsDottedVersion(trimmed)) {
+        VSLog(@"远程版本号格式非法：%@", version);
+        return NO;
+    }
+
+    NSString *build = VSBuildFromVersion(trimmed);
+    NSString *code = VSUpdateCodeFromVersion(trimmed);
+    if (build.length == 0 || code.length == 0) return NO;
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:trimmed forKey:VSKeyShortVersion];
+    [defaults setObject:build forKey:VSKeyBundleVersion];
+    [defaults setObject:code forKey:VSKeyUpdateCode];
+    [defaults setObject:@"remote" forKey:VSKeyVersionSource];
     [defaults synchronize];
 
     [self reload];
@@ -296,13 +399,22 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
     [self reload];
 }
 
+- (void)applyAutoUpdate:(BOOL)autoUpdate {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setBool:autoUpdate forKey:VSKeyAutoUpdate];
+    [defaults synchronize];
+    [self reload];
+}
+
 - (void)resetToDefaults {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults removeObjectForKey:VSKeyShortVersion];
     [defaults removeObjectForKey:VSKeyBundleVersion];
     [defaults removeObjectForKey:VSKeyUpdateCode];
+    [defaults removeObjectForKey:VSKeyVersionSource];
     [defaults setBool:YES forKey:VSKeyEnabled];
     [defaults setBool:YES forKey:VSKeyBlockPopups];
+    [defaults setBool:YES forKey:VSKeyAutoUpdate];
     [defaults synchronize];
     [self reload];
 }
@@ -328,6 +440,20 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
     return value;
 }
 
+- (NSString *)versionSource {
+    [_lock lock];
+    NSString *value = [_versionSource copy];
+    [_lock unlock];
+    return value;
+}
+
+- (NSString *)lookupID {
+    [_lock lock];
+    NSString *value = [_lookupID copy];
+    [_lock unlock];
+    return value;
+}
+
 - (BOOL)enabled {
     [_lock lock];
     BOOL value = _enabled;
@@ -338,6 +464,13 @@ static NSString *VSRegexReplace(NSString *input, NSString *pattern, NSString *te
 - (BOOL)blockPopups {
     [_lock lock];
     BOOL value = _blockPopups;
+    [_lock unlock];
+    return value;
+}
+
+- (BOOL)autoUpdate {
+    [_lock lock];
+    BOOL value = _autoUpdate;
     [_lock unlock];
     return value;
 }
@@ -402,7 +535,127 @@ static void VSSwizzleMethod(Class cls, SEL originalSel, SEL replacementSel, BOOL
 + (void)bootstrap;
 @end
 
-#pragma mark - 3. NSBundle 版本号伪装
+#pragma mark - 3. App Store 实时版本同步
+
+static NSString * const VSItunesLookupFormat = @"https://itunes.apple.com/cn/lookup?id=%@";
+
+@interface VSVersionResolver : NSObject
++ (void)startAutoUpdateIfNeeded;
++ (void)refreshNowWithCompletion:(void (^)(BOOL success, NSString *message))completion;
+@end
+
+@implementation VSVersionResolver
+
++ (NSURLRequest *)lookupRequestForID:(NSString *)lookupID {
+    if (lookupID.length == 0) return nil;
+    NSString *urlString = [NSString stringWithFormat:VSItunesLookupFormat, lookupID];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) return nil;
+
+    NSMutableURLRequest *request =
+        [NSMutableURLRequest requestWithURL:url
+                                cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                            timeoutInterval:15.0];
+    [request setValue:@"VersionSpoof/2.0" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    return request;
+}
+
++ (void)handleResponseData:(NSData *)data
+                     error:(NSError *)error
+                completion:(void (^)(BOOL, NSString *))completion {
+    void (^finish)(BOOL, NSString *) = ^(BOOL success, NSString *message) {
+        VSLog(@"版本同步结果：%@", message);
+        if (!completion) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(success, message);
+        });
+    };
+
+    if (error) {
+        finish(NO, [NSString stringWithFormat:@"联网失败：%@", error.localizedDescription]);
+        return;
+    }
+    if (data.length == 0) {
+        finish(NO, @"服务器返回空数据");
+        return;
+    }
+
+    NSError *jsonError = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+    if (jsonError || ![json isKindOfClass:[NSDictionary class]]) {
+        finish(NO, @"返回内容不是合法 JSON");
+        return;
+    }
+
+    NSArray *results = ((NSDictionary *)json)[@"results"];
+    if (![results isKindOfClass:[NSArray class]] || results.count == 0) {
+        finish(NO, @"results 为空，应用 ID 可能不正确");
+        return;
+    }
+
+    id first = results.firstObject;
+    if (![first isKindOfClass:[NSDictionary class]]) {
+        finish(NO, @"results 结构异常");
+        return;
+    }
+
+    NSString *version = ((NSDictionary *)first)[@"version"];
+    if (![version isKindOfClass:[NSString class]] || version.length == 0) {
+        finish(NO, @"未取到 version 字段");
+        return;
+    }
+
+    BOOL applied = [[VSConfig shared] applyRemoteVersion:version];
+    if (!applied) {
+        finish(NO, [NSString stringWithFormat:@"版本号 %@ 解析失败", version]);
+        return;
+    }
+
+    VSConfig *config = [VSConfig shared];
+    finish(YES, [NSString stringWithFormat:@"已同步到 %@（构建 %@ / code %@）",
+                 config.shortVersion, config.bundleVersion, config.updateCode]);
+}
+
++ (void)refreshNowWithCompletion:(void (^)(BOOL, NSString *))completion {
+    VSConfig *config = [VSConfig shared];
+    NSURLRequest *request = [self lookupRequestForID:config.lookupID];
+    if (!request) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, @"查询地址无效");
+            });
+        }
+        return;
+    }
+
+    NSURLSessionDataTask *task =
+        [[NSURLSession sharedSession] dataTaskWithRequest:request
+                                        completionHandler:^(NSData *data,
+                                                            NSURLResponse *response,
+                                                            NSError *error) {
+        [self handleResponseData:data error:error completion:completion];
+    }];
+    [task resume];
+}
+
++ (void)startAutoUpdateIfNeeded {
+    VSConfig *config = [VSConfig shared];
+    if (!config.autoUpdate) {
+        VSLog(@"自动更新已关闭，跳过 App Store 查询");
+        return;
+    }
+
+    // 构造函数阶段网络栈尚未就绪，延后到 runloop 起来之后再发
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self refreshNowWithCompletion:nil];
+    });
+}
+
+@end
+
+#pragma mark - 4. NSBundle 版本号伪装
 
 static NSDictionary *VSSpoofInfoDictionary(NSDictionary *original) {
     if (original == nil) return nil;
@@ -421,8 +674,8 @@ static NSDictionary *VSSpoofInfoDictionary(NSDictionary *original) {
 
     NSUInteger generation = config.generation;
     [cacheLock lock];
-    // 必须同时校验来源对象：infoDictionary 与 localizedInfoDictionary 是两份数据
-    NSDictionary *cached = (cachedGeneration == generation && cachedOrigin == original) ? cachedDictionary : nil;
+    NSDictionary *cached =
+        (cachedGeneration == generation && cachedOrigin == original) ? cachedDictionary : nil;
     [cacheLock unlock];
     if (cached) return cached;
 
@@ -484,7 +737,7 @@ static void VSInstallBundleHooks(void) {
     VSLog(@"NSBundle hooks 安装完成");
 }
 
-#pragma mark - 4. URL / User-Agent 参数改写
+#pragma mark - 5. URL / User-Agent 参数改写
 
 typedef NS_ENUM(NSInteger, VSValueKind) {
     VSValueKindNone = 0,
@@ -492,7 +745,6 @@ typedef NS_ENUM(NSInteger, VSValueKind) {
     VSValueKindBuildCode
 };
 
-// 查询参数名 -> 该参数应替换成哪一类值
 static VSValueKind VSKindForQueryKey(NSString *key) {
     static NSDictionary<NSString *, NSNumber *> *map;
     static dispatch_once_t once;
@@ -521,7 +773,6 @@ static VSValueKind VSKindForQueryKey(NSString *key) {
     return kind ? (VSValueKind)kind.integerValue : VSValueKindNone;
 }
 
-// 值是否“长得像版本号”，避免误伤 version=2 这类接口版本参数
 static BOOL VSValueLooksLikeVersion(NSString *value, VSValueKind kind) {
     if (kind == VSValueKindShortVersion) {
         return VSIsDottedVersion(value);
@@ -529,7 +780,6 @@ static BOOL VSValueLooksLikeVersion(NSString *value, VSValueKind kind) {
     return VSIsAllDigits(value) && value.length >= 4;
 }
 
-// 返回 nil 表示不修改
 static NSString *VSReplacementForQueryKey(NSString *name, NSString *value) {
     if (name.length == 0) return nil;
 
@@ -550,7 +800,6 @@ static NSString *VSReplacementForQueryKey(NSString *name, NSString *value) {
     return target;
 }
 
-// 保留原始顺序与原始编码，只替换目标键的值
 static NSString *VSRewriteQueryString(NSString *query) {
     if (query.length == 0) return query;
 
@@ -598,10 +847,6 @@ static NSString *VSRewriteURLString(NSString *urlString) {
     return [NSString stringWithFormat:@"%@?%@%@", head, newQuery, fragment];
 }
 
-// 双通道：
-//  ① NSURLComponents（能正确处理百分号编码）
-//  ② 若 components 往返序列化会改动原始 URL（说明存在特殊编码，重写会破坏服务端签名），
-//     退化为原始字符串切片替换，除目标参数外一个字节都不动。
 static NSURL *VSRewriteURL(NSURL *url) {
     if (!url) return url;
 
@@ -652,26 +897,22 @@ static NSURL *VSRewriteURL(NSURL *url) {
     return newURL;
 }
 
-// User-Agent 内的版本字段
 static NSString *VSRewriteUserAgent(NSString *userAgent) {
     if (userAgent.length < 8) return userAgent;
 
     VSConfig *config = [VSConfig shared];
     if (!config.enabled) return userAgent;
 
-    // 系统默认 UA / WebView UA 不动，改了只会破坏其它功能
     if ([userAgent rangeOfString:@"CFNetwork/"].location != NSNotFound) return userAgent;
     if ([userAgent rangeOfString:@"Darwin/"].location != NSNotFound) return userAgent;
     if ([userAgent rangeOfString:@"Safari/"].location != NSNotFound) return userAgent;
 
     NSString *result = userAgent;
 
-    // AppName/413001 或 AppName/413001 ( ... )
     result = VSRegexReplace(result,
                             @"(?<=/)[0-9]{5,9}(?=[\\s;()/]|$)",
                             VSEscapedRegexTemplate(config.bundleVersion));
 
-    // 41.3.0 形态
     result = VSRegexReplace(result,
                             @"(?<=[/= ])[0-9]{1,4}\\.[0-9]{1,4}\\.[0-9]{1,4}(?=[\\s;)/]|$)",
                             VSEscapedRegexTemplate(config.shortVersion));
@@ -769,39 +1010,6 @@ static BOOL VSHeaderFieldIsUserAgent(NSString *field) {
 
 @end
 
-// NSURLSession 是类簇，-[NSURLSession dataTaskWithURL:] 在具体子类上各有实现；
-// 这里只 hook 以 NSURL 为入参的便捷方法，覆盖“不走 NSURLRequest 初始化器”的路径。
-@interface NSURLSession (VSVersionSpoof)
-- (NSURLSessionDataTask *)vs_dataTaskWithURL:(NSURL *)url;
-- (NSURLSessionDataTask *)vs_dataTaskWithURL:(NSURL *)url
-                           completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler;
-- (NSURLSessionDownloadTask *)vs_downloadTaskWithURL:(NSURL *)url;
-- (NSURLSessionDownloadTask *)vs_downloadTaskWithURL:(NSURL *)url
-                                   completionHandler:(void (^)(NSURL *location, NSURLResponse *response, NSError *error))completionHandler;
-@end
-
-@implementation NSURLSession (VSVersionSpoof)
-
-- (NSURLSessionDataTask *)vs_dataTaskWithURL:(NSURL *)url {
-    return [self vs_dataTaskWithURL:VSRewriteURL(url)];
-}
-
-- (NSURLSessionDataTask *)vs_dataTaskWithURL:(NSURL *)url
-                           completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler {
-    return [self vs_dataTaskWithURL:VSRewriteURL(url) completionHandler:completionHandler];
-}
-
-- (NSURLSessionDownloadTask *)vs_downloadTaskWithURL:(NSURL *)url {
-    return [self vs_downloadTaskWithURL:VSRewriteURL(url)];
-}
-
-- (NSURLSessionDownloadTask *)vs_downloadTaskWithURL:(NSURL *)url
-                                   completionHandler:(void (^)(NSURL *location, NSURLResponse *response, NSError *error))completionHandler {
-    return [self vs_downloadTaskWithURL:VSRewriteURL(url) completionHandler:completionHandler];
-}
-
-@end
-
 static void VSInstallNetworkHooks(void) {
     VSSwizzleMethod([NSURLRequest class], @selector(requestWithURL:),
                     @selector(vs_requestWithURL:), YES);
@@ -825,28 +1033,7 @@ static void VSInstallNetworkHooks(void) {
     VSLog(@"网络 hooks 安装完成");
 }
 
-// 延后安装：构造函数阶段不适合提前初始化网络栈
-static void VSInstallSessionHooks(void) {
-    static BOOL installed = NO;
-    if (installed) return;
-    installed = YES;
-
-    Class concreteClass = object_getClass([NSURLSession sharedSession]);
-    Class target = concreteClass ?: [NSURLSession class];
-
-    VSSwizzleMethod(target, @selector(dataTaskWithURL:),
-                    @selector(vs_dataTaskWithURL:), NO);
-    VSSwizzleMethod(target, @selector(dataTaskWithURL:completionHandler:),
-                    @selector(vs_dataTaskWithURL:completionHandler:), NO);
-    VSSwizzleMethod(target, @selector(downloadTaskWithURL:),
-                    @selector(vs_downloadTaskWithURL:), NO);
-    VSSwizzleMethod(target, @selector(downloadTaskWithURL:completionHandler:),
-                    @selector(vs_downloadTaskWithURL:completionHandler:), NO);
-
-    VSLog(@"NSURLSession hooks 安装完成，目标类：%@", NSStringFromClass(target));
-}
-
-#pragma mark - 5. 弹窗拦截
+#pragma mark - 6. 弹窗拦截
 
 static BOOL VSStringMatchesKeywords(NSString *text) {
     if (text.length < 2) return NO;
@@ -926,7 +1113,6 @@ static BOOL VSViewNodeMatchesKeywords(UIView *view) {
         if (VSStringMatchesKeywords([button titleForState:button.state])) return YES;
         if (VSStringMatchesKeywords([button titleForState:UIControlStateNormal])) return YES;
     }
-    if (VSStringMatchesKeywords(view.accessibilityLabel)) return YES;
     return NO;
 }
 
@@ -949,10 +1135,6 @@ static BOOL VSViewTreeMatchesKeywords(UIView *root, NSUInteger budget) {
     return NO;
 }
 
-// 从命中的文本视图向上找“弹窗容器”：
-//  ① 类名像弹窗（xxxAlertView / xxxPopupView / xxxHUD ...）→ 取最外层命中者
-//  ② 否则取最外层“有底色/圆角/边框且明显小于窗口”的卡片
-//  ③ 都不满足则不处理，避免把正常页面藏掉
 static UIView *VSFindOverlayContainer(UIView *view) {
     if (!view) return nil;
 
@@ -980,7 +1162,7 @@ static UIView *VSFindOverlayContainer(UIView *view) {
         if ([className containsString:@"TransitionView"]) break;
 
         if (VSClassLooksLikeOverlayContainer(className)) {
-            classMatch = cursor;   // 持续上溯，最终留下最外层那个
+            classMatch = cursor;
         } else if (!classMatch && cursor != view) {
             CGRect frame = [cursor convertRect:cursor.bounds toView:window];
             CGFloat area = frame.size.width * frame.size.height;
@@ -1005,6 +1187,7 @@ static UIView *VSFindOverlayContainer(UIView *view) {
 
 static void VSHandleSuspectView(UIView *view) {
     if (!view) return;
+    if (![NSThread isMainThread]) return;
 
     VSConfig *config = [VSConfig shared];
     if (!config.enabled || !config.blockPopups) return;
@@ -1023,7 +1206,6 @@ static void VSHandleSuspectView(UIView *view) {
 
     VSLog(@"隐藏自定义弹窗容器：%@", NSStringFromClass([container class]));
 
-    // 部分 App 会在 layout 之后重新显示弹窗，补一次压制
     __weak UIView *weakContainer = container;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -1034,9 +1216,9 @@ static void VSHandleSuspectView(UIView *view) {
     });
 }
 
-// 任意可见文本被设置时调用，只做一次短字符串匹配，代价极低
 static void VSConsiderText(UIView *view, NSString *text) {
     if (!view || text.length < 2) return;
+    if (![NSThread isMainThread]) return;
     if (!VSStringMatchesKeywords(text)) return;
 
     __weak UIView *weakView = view;
@@ -1071,7 +1253,6 @@ static void VSConsiderText(UIView *view, NSString *text) {
 }
 
 - (BOOL)vs_shouldIgnoreViewController:(UIViewController *)viewController {
-    // 本库自己弹出的设置面板不拦
     return objc_getAssociatedObject(viewController, &VSPanelMarkerKey) != nil;
 }
 
@@ -1089,7 +1270,6 @@ static void VSConsiderText(UIView *view, NSString *text) {
         return NO;
     }
 
-    // 自定义弹窗控制器
     if (viewController.isViewLoaded) {
         UIView *view = viewController.view;
         if (view && VSViewTreeMatchesKeywords(view, 200)) return YES;
@@ -1101,13 +1281,14 @@ static void VSConsiderText(UIView *view, NSString *text) {
 
 @interface UIView (VSVersionSpoof)
 - (void)vs_didMoveToSuperview;
-- (void)vs_setAccessibilityLabel:(NSString *)accessibilityLabel;
 @end
 
 @implementation UIView (VSVersionSpoof)
 
 - (void)vs_didMoveToSuperview {
     [self vs_didMoveToSuperview];
+
+    if (![NSThread isMainThread]) return;
 
     VSConfig *config = [VSConfig shared];
     if (!config.enabled || !config.blockPopups) return;
@@ -1124,11 +1305,6 @@ static void VSConsiderText(UIView *view, NSString *text) {
         if (!VSViewTreeMatchesKeywords(strongSelf, 60)) return;
         VSHandleSuspectView(strongSelf);
     });
-}
-
-- (void)vs_setAccessibilityLabel:(NSString *)accessibilityLabel {
-    [self vs_setAccessibilityLabel:accessibilityLabel];
-    VSConsiderText(self, accessibilityLabel);
 }
 
 @end
@@ -1217,8 +1393,6 @@ static void VSInstallUIHooks(void) {
 
     VSSwizzleMethod([UIView class], @selector(didMoveToSuperview),
                     @selector(vs_didMoveToSuperview), NO);
-    VSSwizzleMethod([UIView class], @selector(setAccessibilityLabel:),
-                    @selector(vs_setAccessibilityLabel:), NO);
 
     VSSwizzleMethod([UILabel class], @selector(setText:), @selector(vs_setText:), NO);
     VSSwizzleMethod([UILabel class], @selector(setAttributedText:), @selector(vs_setAttributedText:), NO);
@@ -1235,13 +1409,9 @@ static void VSInstallUIHooks(void) {
     VSLog(@"UI hooks 安装完成");
 }
 
-#pragma mark - 6. 窗口 / 顶层控制器定位
+#pragma mark - 7. 窗口 / 顶层控制器定位
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-
-// 通过运行时取值读取 connectedScenes / scene.windows，
-// 全程不出现 UIScene / UIWindowScene 类型。
+// 通过运行时取值读取 connectedScenes / scene.windows，全程不出现 UIScene / UIWindowScene 类型。
 // 原因：部分 iOS SDK 的 UIKit.tbd 未导出这两个类的符号，静态引用会导致
 //   Undefined symbols for architecture arm64: "_OBJC_CLASS_$_UIScene"
 // 链接失败；改成动态查类后与 SDK 版本解耦。
@@ -1262,6 +1432,9 @@ static NSArray<UIWindow *> *VSSceneWindows(id scene) {
     if ([windows isKindOfClass:[NSSet class]]) return [(NSSet *)windows allObjects];
     return @[];
 }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 static UIWindow *VSFindKeyWindow(void) {
     UIApplication *application = [UIApplication sharedApplication];
@@ -1327,55 +1500,14 @@ static UIViewController *VSFindTopViewController(void) {
     return controller;
 }
 
-static void VSPresentTogglePanel(void) {
-    VSConfig *config = [VSConfig shared];
-
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"开关设置"
-                                                                  message:nil
-                                                           preferredStyle:UIAlertControllerStyleActionSheet];
-    objc_setAssociatedObject(sheet, &VSPanelMarkerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    [sheet addAction:[UIAlertAction actionWithTitle:(config.enabled ? @"关闭版本伪装" : @"开启版本伪装")
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *action) {
-        [config applyEnabled:!config.enabled];
-        VSShowSimpleAlert(@"已切换", config.enabled ? @"版本伪装已开启，网络参数实时生效。" : @"版本伪装已关闭。");
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:(config.blockPopups ? @"关闭弹窗拦截" : @"开启弹窗拦截")
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction *action) {
-        [config applyBlockPopups:!config.blockPopups];
-        VSShowSimpleAlert(@"已切换", config.blockPopups ? @"弹窗拦截已开启。" : @"弹窗拦截已关闭。");
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"恢复默认值"
-                                             style:UIAlertActionStyleDestructive
-                                           handler:^(UIAlertAction *action) {
-        [config resetToDefaults];
-        VSShowSimpleAlert(@"已恢复默认", @"默认值 41.3.0 / 413001 / 41309900，重启 App 后生效。");
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-
-    UIViewController *top = VSFindTopViewController();
-    if (!top) return;
-
-    UIPopoverPresentationController *popover = sheet.popoverPresentationController;
-    if (popover) {
-        popover.sourceView = top.view;
-        popover.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds),
-                                        CGRectGetMidY(top.view.bounds), 1.0, 1.0);
-        popover.permittedArrowDirections = 0;
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [top presentViewController:sheet animated:YES completion:nil];
-    });
+static NSString *VSVersionSourceDisplayName(NSString *source) {
+    if ([source isEqualToString:@"remote"]) return @"App Store 实时获取";
+    if ([source isEqualToString:@"manual"]) return @"面板手动设置";
+    if ([source isEqualToString:@"default"]) return @"内置默认值";
+    return @"本地缓存";
 }
 
-#pragma mark - 7. 三指双击手势 + 设置面板
+#pragma mark - 8. 三指双击手势 + 设置面板
 
 @interface VSGestureHandler : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
@@ -1422,15 +1554,19 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
         VSLog(@"没有可用的顶层控制器，面板未展示");
         return;
     }
-
-    // 防止重复弹面板
-    if (objc_getAssociatedObject(top, &VSPresentingMarkerKey)) return;
-    objc_setAssociatedObject(top, &VSPresentingMarkerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (top.presentedViewController) return;
 
     VSConfig *config = [VSConfig shared];
 
+    NSString *message = [NSString stringWithFormat:
+                         @"来源：%@\n构建号 %@ · code %@\n自动更新：%@",
+                         VSVersionSourceDisplayName(config.versionSource),
+                         config.bundleVersion,
+                         config.updateCode,
+                         config.autoUpdate ? @"开启" : @"关闭"];
+
     UIAlertController *panel = [UIAlertController alertControllerWithTitle:@"VersionSpoof 设置"
-                                                                  message:@"网络参数与弹窗拦截实时生效；Info.plist 版本号重启 App 后生效"
+                                                                  message:message
                                                            preferredStyle:UIAlertControllerStyleAlert];
     objc_setAssociatedObject(panel, &VSPanelMarkerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
@@ -1449,7 +1585,7 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
 
     [panel addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         applyStyle(textField);
-        textField.placeholder = @"版本号（如 41.3.0）";
+        textField.placeholder = @"版本号（如 42.1.0）";
         textField.text = config.shortVersion;
         textField.accessibilityIdentifier = @"vs.shortVersion";
         shortVersionField = textField;
@@ -1457,7 +1593,7 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
 
     [panel addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         applyStyle(textField);
-        textField.placeholder = @"构建号（如 413001）";
+        textField.placeholder = @"构建号（如 421001）";
         textField.text = config.bundleVersion;
         textField.accessibilityIdentifier = @"vs.bundleVersion";
         bundleVersionField = textField;
@@ -1465,7 +1601,7 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
 
     [panel addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         applyStyle(textField);
-        textField.placeholder = @"update_version_code（如 41309900）";
+        textField.placeholder = @"update_version_code（如 42109900）";
         textField.text = config.updateCode;
         textField.accessibilityIdentifier = @"vs.updateCode";
         updateCodeField = textField;
@@ -1479,25 +1615,34 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
                                    updateCode:updateCodeField.text];
         if (saved) {
             VSShowSimpleAlert(@"已保存",
-                              [NSString stringWithFormat:@"%@ (%@) / %@\n\n网络参数与弹窗拦截已生效；Info.plist 版本号重启 App 后生效。",
+                              [NSString stringWithFormat:@"%@ (%@) / %@\n\n网络参数已实时生效；Info.plist 版本号重启 App 后生效。",
                                config.shortVersion, config.bundleVersion, config.updateCode]);
         } else {
             VSShowSimpleAlert(@"保存失败",
-                              @"格式要求：\n· 版本号形如 41.3.0（点分段纯数字）\n· 构建号为不少于 4 位数字\n· update_version_code 为纯数字");
+                              @"格式要求：\n· 版本号形如 42.1.0（点分段纯数字）\n· 构建号为不少于 4 位数字\n· update_version_code 为纯数字");
         }
     }]];
 
-    [panel addAction:[UIAlertAction actionWithTitle:@"开关设置"
+    [panel addAction:[UIAlertAction actionWithTitle:@"联网刷新版本"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction *action) {
-        VSPresentTogglePanel();
+        [VSVersionResolver refreshNowWithCompletion:^(BOOL success, NSString *text) {
+            VSShowSimpleAlert(success ? @"同步成功" : @"同步失败", text);
+        }];
+    }]];
+
+    NSString *autoTitle = config.autoUpdate ? @"关闭自动更新" : @"开启自动更新";
+    [panel addAction:[UIAlertAction actionWithTitle:autoTitle
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+        [config applyAutoUpdate:!config.autoUpdate];
+        VSShowSimpleAlert(@"已切换",
+                          config.autoUpdate ? @"每次启动会自动拉取 App Store 最新版本号。" : @"已停止自动拉取，使用当前缓存值。");
     }]];
 
     [panel addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
 
-    [top presentViewController:panel animated:YES completion:^{
-        objc_setAssociatedObject(top, &VSPresentingMarkerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }];
+    [top presentViewController:panel animated:YES completion:nil];
 }
 
 @end
@@ -1517,7 +1662,7 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
     for (UIGestureRecognizer *recognizer in window.gestureRecognizers) {
         if (![recognizer isKindOfClass:[UITapGestureRecognizer class]]) continue;
         UITapGestureRecognizer *tap = (UITapGestureRecognizer *)recognizer;
-        if (tap.numberOfTouchesRequired == 3 && tap.numberOfTapsRequired == 2) return; // 已安装
+        if (tap.numberOfTouchesRequired == 3 && tap.numberOfTapsRequired == 2) return;
     }
 
     UITapGestureRecognizer *tap =
@@ -1571,7 +1716,6 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
 #pragma clang diagnostic pop
 
 + (void)bootstrap {
-    // 构造函数执行时窗口尚未创建：定时重试 + makeKeyAndVisible hook 双保险
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self installOnAllWindows];
@@ -1588,29 +1732,72 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
 
 @end
 
-#pragma mark - 8. 入口
+#pragma mark - 9. 启动崩溃看门狗
+
+// 每次启动写时间戳，存活满 VSHeartbeatSeconds 后再写一次。
+// 下次启动若发现距离上次时间戳不足 VSHeartbeatSeconds，判定为异常退出；
+// 连续 VSSegfaultThreshold 次则自动关闭全部 hook，避免无限闪退。
+static void VSLaunchWatchdogStart(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval last = [defaults doubleForKey:VSKeyLaunchTimestamp];
+    NSInteger segfaults = [defaults integerForKey:VSKeyLaunchSegfaults];
+
+    if (last > 0 && (now - last) < VSHeartbeatSeconds) {
+        segfaults += 1;
+    } else {
+        segfaults = 0;
+    }
+
+    [defaults setInteger:segfaults forKey:VSKeyLaunchSegfaults];
+    [defaults setDouble:now forKey:VSKeyLaunchTimestamp];
+    [defaults synchronize];
+
+    if (segfaults >= VSSegfaultThreshold) {
+        [defaults setBool:NO forKey:VSKeyEnabled];
+        [defaults setBool:NO forKey:VSKeyBlockPopups];
+        [defaults setInteger:0 forKey:VSKeyLaunchSegfaults];
+        [defaults synchronize];
+        VSLog(@"检测到连续异常退出，已自动进入安全模式（伪装与弹窗拦截已关闭）");
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(VSHeartbeatSeconds * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        NSUserDefaults *store = [NSUserDefaults standardUserDefaults];
+        [store setDouble:[NSDate date].timeIntervalSince1970 forKey:VSKeyLaunchTimestamp];
+        [store setInteger:0 forKey:VSKeyLaunchSegfaults];
+        [store synchronize];
+    });
+}
+
+#pragma mark - 10. 入口
 
 __attribute__((constructor))
 static void VSInitVersionSpoof(void) {
     @autoreleasepool {
-        // 先把配置读进来，保证后面任何 hook 都有值可用
+        // ① 崩溃看门狗：先判断是不是连续闪退，必要时自动降级
+        VSLaunchWatchdogStart();
+
+        // ② 先读本地缓存（首次运行会退回内置默认值 41.3.0 / 413001 / 41309900）
         [[VSConfig shared] reload];
 
-        VSInstallBundleHooks();
-        VSInstallNetworkHooks();
-        VSInstallUIHooks();
+        // ③ 只有总开关打开时才安装 hook
+        if ([VSConfig shared].enabled) {
+            VSInstallBundleHooks();
+            VSInstallNetworkHooks();
+            VSInstallUIHooks();
+            [VSGestureInstaller bootstrap];
+        } else {
+            VSLog(@"安全模式：伪装总开关为关闭状态，跳过全部 hook");
+        }
 
-        // 依赖网络栈 / UIKit 的部分延后安装
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            VSInstallSessionHooks();
-        });
+        // ④ 联网拉取 App Store 最新版本号，命中后覆盖内存与缓存
+        [VSVersionResolver startAutoUpdateIfNeeded];
 
-        [VSGestureInstaller bootstrap];
-
-        VSLog(@"VersionSpoof 初始化完成 version=%@ build=%@ code=%@",
+        VSLog(@"VersionSpoof 初始化完成 version=%@ build=%@ code=%@ source=%@",
               [VSConfig shared].shortVersion,
               [VSConfig shared].bundleVersion,
-              [VSConfig shared].updateCode);
+              [VSConfig shared].updateCode,
+              [VSConfig shared].versionSource);
     }
 }
