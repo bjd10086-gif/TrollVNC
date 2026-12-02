@@ -39,7 +39,8 @@ workflows:
           cd VersionSpoof
           lipo -info "build/${DYLIB_NAME}.dylib"
           otool -L "build/${DYLIB_NAME}.dylib"
-          nm -gU "build/${DYLIB_NAME}.dylib" | grep -i VSInitVersionSpoof || true
+          otool -l "build/${DYLIB_NAME}.dylib" | grep -q "__mod_init_func" && echo "constructor(__mod_init_func) OK"
+          nm -gU "build/${DYLIB_NAME}.dylib" | head -n 20
           shasum -a 256 "build/${DYLIB_NAME}.dylib" | tee build/SHA256SUMS.txt
 
     artifacts:

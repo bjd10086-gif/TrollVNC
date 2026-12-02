@@ -28,8 +28,6 @@ build_arch() {
     -mios-version-min="$MIN_IOS" \
     -framework Foundation \
     -framework UIKit \
-    -framework CoreGraphics \
-    -framework QuartzCore \
     -Wl,-undefined,dynamic_lookup \
     -install_name "@executable_path/${NAME}.dylib" \
     -o "$out" \
