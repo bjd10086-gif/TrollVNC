@@ -32,6 +32,12 @@ static NSString *const kRealVersionCode    = @"280400";     // 真实数字版�
 
 static NSString *const kUserAgentField     = @"User-Agent";
 
+// 弹窗拦截是可选编译项，默认 0 = 产物里完全不含 UIViewController 的方法替换。
+// 需要时编译加 -DVS_ENABLE_POPUP_BLOCK=1（build.sh 支持 POPUP_BLOCK=1）。
+#ifndef VS_ENABLE_POPUP_BLOCK
+#define VS_ENABLE_POPUP_BLOCK 0
+#endif
+
 #pragma mark - Hook 原实现登记表
 //
 // 安装时按「类 -> 原 IMP」登记；调用时沿实例真实类向上查找。
@@ -348,9 +354,9 @@ static id SpoofRequestInitWithURLAndPolicy(id self, SEL _cmd, NSURL *URL,
                                                                                          finalURL, policy, timeout);
 }
 
-#pragma mark - Hook: -[UIViewController presentViewController:animated:completion:]
+#pragma mark - Hook: -[UIViewController presentViewController:animated:completion:]（可选编译）
+#if VS_ENABLE_POPUP_BLOCK
 
-// 强短语：自定义弹窗必须命中这些才算更新弹窗，避免「更新头像 / 更新资料 / 隐私政策更新」这类页面文案误伤
 static NSArray<NSString *> *SpoofStrongUpdateKeywords(void) {
     static NSArray<NSString *> *keywords = nil;
     static dispatch_once_t onceToken;
@@ -510,6 +516,8 @@ static void SpoofPresentViewController(id self, SEL _cmd, UIViewController *view
                                                                             viewController, animated, completion);
 }
 
+#endif /* VS_ENABLE_POPUP_BLOCK */
+
 #pragma mark - Hook 安装器
 
 static void SpoofHookClassIfOwnsSelector(Class cls, SEL selector, IMP replacement) {
@@ -589,12 +597,17 @@ static void SpoofInstallRequestHooks(void) {
 }
 
 static void SpoofInstallAlertHooks(void) {
+#if VS_ENABLE_POPUP_BLOCK
     Class viewControllerClass = objc_getClass("UIViewController");
     if (!viewControllerClass) return;
 
     SpoofInstallSelectorInFamily(viewControllerClass,
                                  @selector(presentViewController:animated:completion:),
                                  (IMP)(void *)SpoofPresentViewController);
+    NSLog(@"[VersionSpoof] 弹窗拦截已启用（VS_ENABLE_POPUP_BLOCK=1）");
+#else
+    NSLog(@"[VersionSpoof] 弹窗拦截未编译（VS_ENABLE_POPUP_BLOCK=0），产物不含任何 UIViewController 方法替换");
+#endif
 }
 
 #pragma mark - 入口

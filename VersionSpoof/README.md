@@ -12,7 +12,7 @@
 | 伪装范围 | 仅 URL 路径**整段**命中 `passport`、`app_alert_check`、`check_version` 的请求 |
 | query 改写 | `version_code=` / `app_version=` / `manifest_version_code=` → `41.3.0`；`update_version_code=` → `41309900` |
 | User-Agent | 仅白名单请求：`28.4.0` → `41.3.0`，`280400` → `413001`（带数字边界，`128.4.0`、`2804001` 不会误改） |
-| 更新弹窗 | `presentViewController:animated:completion:` 拦截更新弹窗：`UIAlertController` 命中「更新 / 升级 / 版本过低」；自定义弹窗需命中强短语（版本过低 / 发现新版本 / 强制更新 / 立即升级 等）、视图树 ≤ 80 节点、类名不含 login/auth/web 等登录流程特征；判定过程出任何异常一律放行 |
+| 更新弹窗（可选编译） | 默认 `POPUP_BLOCK=0`，产物里**不含任何 `UIViewController` 方法替换**；`POPUP_BLOCK=1 ./build.sh` 才编入拦截逻辑（`UIAlertController` 弱词判定 + 自定义弹窗强短语 + 登录流程类名放行 + 判定异常一律放行） |
 
 `/passport_info/`、`/mypassport/` 这类近似段不命中；非白名单请求传入的 `NSURL` 原对象直接放行，不做任何改写。
 
@@ -21,7 +21,10 @@
 ```bash
 cd VersionSpoof
 ./build.sh
-# 产物: build/VersionSpoof.dylib （arm64 + arm64e fat）
+# 产物: build/VersionSpoof.dylib （arm64 + arm64e fat，默认不含 UI hook）
+
+POPUP_BLOCK=1 ./build.sh
+# 需要同时拦截更新弹窗时，编入 present 拦截逻辑
 ```
 
 手动编译：
