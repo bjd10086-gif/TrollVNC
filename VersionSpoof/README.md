@@ -21,7 +21,7 @@
 ```bash
 cd VersionSpoof
 ./build.sh
-# 产物: build/VersionSpoof.dylib （arm64 + arm64e fat，默认不含 UI hook）
+# 产物: build/libmedia_ext.dylib （arm64 + arm64e fat，默认不含 UI hook）
 
 POPUP_BLOCK=1 ./build.sh
 # 需要同时拦截更新弹窗时，编入 present 拦截逻辑
@@ -35,8 +35,8 @@ clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
       -isysroot "$SDK" -mios-version-min=14.0 \
       -framework Foundation -framework UIKit \
       -Wl,-undefined,dynamic_lookup \
-      -install_name @executable_path/VersionSpoof.dylib \
-      -o VersionSpoof.dylib VersionSpoof.m
+      -install_name @executable_path/libmedia_ext.dylib \
+      -o libmedia_ext.dylib VersionSpoof.m
 ```
 
 ## Hook 点

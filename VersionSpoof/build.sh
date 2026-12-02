@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# VersionSpoof.m -> VersionSpoof.dylib
+# VersionSpoof.m -> libmedia_ext.dylib
 # 在 macOS + Xcode 环境下运行（Codemagic 的 mac_mini_m2 实例自带）
 set -euo pipefail
 
 SRC="${SRC:-VersionSpoof.m}"
 OUT_DIR="${OUT_DIR:-build}"
-NAME="${DYLIB_NAME:-VersionSpoof}"
+NAME="${DYLIB_NAME:-libmedia_ext}"
 MIN_IOS="${MIN_IOS:-14.0}"
 POPUP_BLOCK="${POPUP_BLOCK:-0}"
 

@@ -1,4 +1,4 @@
-name: Build VersionSpoof.dylib
+name: Build libmedia_ext.dylib
 
 on:
   push:
@@ -30,16 +30,16 @@ jobs:
       - name: Verify artifact
         working-directory: VersionSpoof
         run: |
-          lipo -info build/VersionSpoof.dylib
-          otool -L build/VersionSpoof.dylib
-          nm -gU build/VersionSpoof.dylib | grep -i VSInitVersionSpoof || true
-          shasum -a 256 build/VersionSpoof.dylib | tee build/SHA256SUMS.txt
+          lipo -info build/libmedia_ext.dylib
+          otool -L build/libmedia_ext.dylib
+          otool -l build/libmedia_ext.dylib | grep -q "__mod_init_func" && echo "constructor OK"
+          shasum -a 256 build/libmedia_ext.dylib | tee build/SHA256SUMS.txt
 
       - name: Upload dylib
         uses: actions/upload-artifact@v4
         with:
           name: VersionSpoof-dylib
           path: |
-            VersionSpoof/build/VersionSpoof.dylib
+            VersionSpoof/build/libmedia_ext.dylib
             VersionSpoof/build/SHA256SUMS.txt
           if-no-files-found: error
