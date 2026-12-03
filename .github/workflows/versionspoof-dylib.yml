@@ -21,7 +21,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           clang --version | head -n 1
 
-      - name: Build dylib (arm64 / arm64e, lipo merged)
+      - name: Build dylib (arm64)
         working-directory: VersionSpoof
         run: |
           chmod +x build.sh

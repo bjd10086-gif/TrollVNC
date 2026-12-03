@@ -26,7 +26,7 @@ workflows:
           xcrun --sdk iphoneos --show-sdk-path
           clang --version | head -n 1
 
-      - name: 编译 dylib（arm64 / arm64e，lipo 合并）
+      - name: 编译 dylib（arm64）
         script: |
           set -e
           cd VersionSpoof
@@ -39,38 +39,11 @@ workflows:
           cd VersionSpoof
           lipo -info "build/${DYLIB_NAME}.dylib"
           otool -L "build/${DYLIB_NAME}.dylib"
+          if otool -L "build/${DYLIB_NAME}.dylib" | grep -Fq "/UIKit.framework/"; then
+            echo "Unexpected UIKit dependency"
+            exit 1
+          fi
           otool -l "build/${DYLIB_NAME}.dylib" | grep -q "__mod_init_func" && echo "constructor(__mod_init_func) OK"
-          nm -gU "build/${DYLIB_NAME}.dylib" | head -n 20
-          shasum -a 256 "build/${DYLIB_NAME}.dylib" | tee build/SHA256SUMS.txt
-
-    artifacts:
-      - VersionSpoof/build/*.dylib
-      - VersionSpoof/build/SHA256SUMS.txt
-
-  versionspoof-dylib-mode0:
-    name: Build libmedia_ext.dylib (MODE=0 对照：只装替换不改URL)
-    instance_type: mac_mini_m2
-    max_build_duration: 30
-    environment:
-      xcode: latest
-      vars:
-        MIN_IOS: "14.0"
-        DYLIB_NAME: libmedia_ext
-        SPOOF_MODE: "0"
-        POPUP_BLOCK: "0"
-    scripts:
-      - name: 编译 dylib（MODE=0）
-        script: |
-          set -e
-          cd VersionSpoof
-          chmod +x build.sh
-          ./build.sh
-
-      - name: 产物校验
-        script: |
-          set -e
-          cd VersionSpoof
-          lipo -info "build/${DYLIB_NAME}.dylib"
           shasum -a 256 "build/${DYLIB_NAME}.dylib" | tee build/SHA256SUMS.txt
 
     artifacts:
