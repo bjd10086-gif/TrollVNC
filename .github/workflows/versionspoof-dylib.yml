@@ -32,7 +32,12 @@ jobs:
         run: |
           lipo -info build/libmedia_ext.dylib
           otool -L build/libmedia_ext.dylib
-          otool -l build/libmedia_ext.dylib | grep -q "__mod_init_func" && echo "constructor OK"
+          if otool -l build/libmedia_ext.dylib | grep -Eq 'sectname (__mod_init_func|__init_offsets)'; then
+            echo "constructor section OK"
+          else
+            echo "constructor section missing"
+            exit 1
+          fi
           shasum -a 256 build/libmedia_ext.dylib | tee build/SHA256SUMS.txt
 
       - name: Upload dylib

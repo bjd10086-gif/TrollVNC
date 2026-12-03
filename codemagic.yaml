@@ -43,7 +43,12 @@ workflows:
             echo "Unexpected UIKit dependency"
             exit 1
           fi
-          otool -l "build/${DYLIB_NAME}.dylib" | grep -q "__mod_init_func" && echo "constructor(__mod_init_func) OK"
+          if otool -l "build/${DYLIB_NAME}.dylib" | grep -Eq 'sectname (__mod_init_func|__init_offsets)'; then
+            echo "constructor section OK"
+          else
+            echo "constructor section missing"
+            exit 1
+          fi
           shasum -a 256 "build/${DYLIB_NAME}.dylib" | tee build/SHA256SUMS.txt
 
     artifacts:
