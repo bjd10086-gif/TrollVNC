@@ -15,7 +15,7 @@ xcrun --sdk iphoneos clang \
   -arch arm64 \
   -mios-version-min="$MIN_IOS" \
   -isysroot "$SDK" \
-  -fobjc-arc -O2 -dynamiclib \
+  -fobjc-arc -fblocks -O2 -dynamiclib \
   -install_name "@executable_path/${NAME}.dylib" \
   -framework Foundation \
   "$SRC" -o "$OUT_DIR/${NAME}.dylib"
